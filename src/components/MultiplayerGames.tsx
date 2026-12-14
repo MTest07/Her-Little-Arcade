@@ -30,6 +30,7 @@ import { PersonalizedItemRecord } from './SinglePlayerGames';
 import { soundFX } from '@/src/lib/sound';
 import { AnimatedSkinnedAvatar } from './CosmeticAvatarAndBanner';
 import { MultiplayerRoomState, RoomCoupleTeam } from './VoiceAndLobbyDock';
+import PostGameRematchSection from './PostGameRematchSection';
 import {
   ArrowLeft,
   Play,
@@ -60,6 +61,8 @@ interface MultiplayerGamesProps {
     equippedSkin?: string;
   };
   activeRoom?: MultiplayerRoomState | null;
+  authFetcher?: (url: string, options?: RequestInit) => Promise<Response>;
+  onRoomUpdated?: (room: MultiplayerRoomState) => void;
   roomMode?: '1v1' | '2v2';
   roomTeams?: RoomCoupleTeam[];
   roomGameState?: Record<string, unknown>;
@@ -78,12 +81,53 @@ interface MultiplayerGamesProps {
   ) => void;
 }
 
+function parseMultiplayerRoomPayload(dbRoom: Record<string, unknown>): MultiplayerRoomState {
+  const safeParse = <T,>(raw: unknown, fallback: T): T => {
+    if (typeof raw !== 'string' || !raw) return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  };
+  const resolvedMode =
+    dbRoom.mode === 'party' ? 'party' : dbRoom.mode === '2v2' ? '2v2' : '1v1';
+  return {
+    roomCode: String(dbRoom.roomCode || ''),
+    gameId: String(dbRoom.gameId || 'tic-tac-toe'),
+    mode: resolvedMode,
+    visibility: dbRoom.visibility === 'private' ? 'private' : 'public',
+    joinPolicy:
+      dbRoom.joinPolicy === 'approval_required' ? 'approval_required' : 'immediate',
+    maxPlayers: Number(dbRoom.maxPlayers || 2),
+    hostUid: String(dbRoom.hostUid || ''),
+    hostName: String(dbRoom.hostName || 'Player'),
+    hostAvatar: String(dbRoom.hostAvatar || '🦊'),
+    status:
+      dbRoom.status === 'playing'
+        ? 'playing'
+        : dbRoom.status === 'finished'
+        ? 'finished'
+        : 'lobby',
+    settings: safeParse(dbRoom.settingsJson, {}),
+    players: safeParse(dbRoom.playersJson, []),
+    teams: safeParse(dbRoom.teamsJson, []),
+    pendingRequests: safeParse(dbRoom.pendingRequestsJson, []),
+    invitedUids: safeParse(dbRoom.invitedUidsJson, []),
+    gameState: safeParse(dbRoom.gameStateJson, {}),
+    chat: safeParse(dbRoom.chatJson, []),
+    voiceParticipants: safeParse(dbRoom.voiceParticipantsJson, []),
+  };
+}
+
 export function MultiplayerGameArena({
   gameId,
   playerName,
   partnerName,
   currentUser,
   activeRoom,
+  authFetcher,
+  onRoomUpdated,
   roomMode = '1v1',
   roomTeams = [],
   roomGameState,
@@ -122,8 +166,22 @@ export function MultiplayerGameArena({
   const [musicActive, setMusicActive] = useState<boolean>(soundFX.musicEnabled);
 
   const lastRecordedSeedRef = useRef<string>('');
+  const lastRoomCodeRef = useRef<string>(activeRoom?.roomCode || '');
 
   const sessionSeed = Number(effectiveRoomState.sessionSeed || localSeed);
+
+  useEffect(() => {
+    const nextCode = activeRoom?.roomCode || '';
+    if (nextCode && nextCode !== lastRoomCodeRef.current) {
+      lastRoomCodeRef.current = nextCode;
+      Promise.resolve().then(() => {
+        setScore(0);
+        setPartnerScore(0);
+        setShellState('playing');
+        soundFX.playSuccess();
+      });
+    }
+  }, [activeRoom?.roomCode]);
 
   const roomPlayers = activeRoom?.players || [];
   const effectiveTeams = activeRoom?.teams?.length ? activeRoom.teams : roomTeams;
@@ -249,6 +307,7 @@ export function MultiplayerGameArena({
           earnedXp,
           earnedCoins,
           {
+            roomCode: activeRoom?.roomCode,
             sessionSeed,
             matchMode: effectiveMode,
             team1: slot1Label,
@@ -368,6 +427,7 @@ export function MultiplayerGameArena({
       earnedCoins,
       {
         ...details,
+        roomCode: activeRoom?.roomCode,
         sessionSeed,
         matchMode: effectiveMode,
         team1: slot1Label,
@@ -849,22 +909,49 @@ export function MultiplayerGameArena({
                 </div>
               </div>
             </div>
-            <div className="mt-5 flex gap-2.5">
-              <button
-                type="button"
-                data-start="true"
-                onClick={triggerFreshSession}
-                className="flex-1 rounded-lg bg-amber-500 py-2.5 text-xs font-bold text-stone-950 hover:bg-amber-400"
-              >
-                Rematch Together (Fresh Board)
-              </button>
-              <button
-                type="button"
-                onClick={onBackToArcade}
-                className="flex-1 rounded-lg border border-stone-700 bg-stone-800 py-2.5 text-xs font-semibold text-stone-200 hover:bg-stone-700"
-              >
-                Arcade Hub
-              </button>
+            <div className="mt-5">
+              {activeRoom?.roomCode ? (
+                <PostGameRematchSection
+                  roomCode={activeRoom.roomCode}
+                  currentUid={currentUser?.uid}
+                  currentName={currentUser?.username || playerName}
+                  opponentName={mySlot === 1 ? slot2Label : slot1Label}
+                  isTurnBasedSwap={
+                    gameDef.id === 'tic-tac-toe' ||
+                    gameDef.id === 'connect-four' ||
+                    gameDef.id === 'battleship'
+                  }
+                  authFetcher={authFetcher}
+                  onRematchAccepted={(nextRoom) => {
+                    const parsed = parseMultiplayerRoomPayload(
+                      nextRoom as unknown as Record<string, unknown>
+                    );
+                    if (onRoomUpdated) {
+                      onRoomUpdated(parsed);
+                    }
+                    soundFX.playSuccess();
+                  }}
+                  onReturnToSelection={onBackToArcade}
+                />
+              ) : (
+                <div className="flex gap-2.5">
+                  <button
+                    type="button"
+                    data-start="true"
+                    onClick={triggerFreshSession}
+                    className="flex-1 rounded-lg bg-amber-500 py-2.5 text-xs font-bold text-stone-950 hover:bg-amber-400"
+                  >
+                    Rematch Together (Fresh Board)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onBackToArcade}
+                    className="flex-1 rounded-lg border border-stone-700 bg-stone-800 py-2.5 text-xs font-semibold text-stone-200 hover:bg-stone-700"
+                  >
+                    Return to Game Selection
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>

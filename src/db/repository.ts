@@ -4785,11 +4785,18 @@ export async function upsertMultiplayerRoom(input: {
       input.maxPlayers ||
       (effectiveMode === 'party' ? 20 : effectiveMode === '2v2' ? 4 : 2);
 
+    // Detect if the match has reached a completed/gameover state
+    const isGameStateFinished =
+      mergedGameState.matchStatus === 'gameover' ||
+      mergedGameState.phase === 'finished' ||
+      Boolean(mergedGameState.matchOutcome);
+
     // Never downgrade a room from 'playing' back to 'lobby' unless explicitly resetting
-    const resolvedStatus =
-      existingRoom?.status === 'playing' && input.status === 'lobby' && !isReset
-        ? 'playing'
-        : input.status;
+    const resolvedStatus = isGameStateFinished
+      ? 'finished'
+      : existingRoom?.status === 'playing' && input.status === 'lobby' && !isReset
+      ? 'playing'
+      : input.status;
 
     const rows = await db
       .insert(rooms)
@@ -4834,6 +4841,21 @@ export async function upsertMultiplayerRoom(input: {
         },
       })
       .returning();
+
+    if (resolvedStatus === 'finished') {
+      await db
+        .update(gameInvitations)
+        .set({ status: 'expired', updatedAt: new Date() })
+        .where(
+          and(
+            eq(gameInvitations.roomCode, cleanCode),
+            or(
+              eq(gameInvitations.status, 'pending'),
+              eq(gameInvitations.status, 'accepted')
+            )
+          )
+        );
+    }
 
     return await getRoomByCode(rows[0].roomCode);
   } catch (error) {
@@ -5015,6 +5037,24 @@ export async function recordPartyMatchResult(input: {
         }
       }
     }
+
+    await db
+      .update(rooms)
+      .set({ status: 'finished', updatedAt: new Date() })
+      .where(eq(rooms.roomCode, cleanCode));
+
+    await db
+      .update(gameInvitations)
+      .set({ status: 'expired', updatedAt: new Date() })
+      .where(
+        and(
+          eq(gameInvitations.roomCode, cleanCode),
+          or(
+            eq(gameInvitations.status, 'pending'),
+            eq(gameInvitations.status, 'accepted')
+          )
+        )
+      );
 
     const actorRows = await db.select().from(users).where(eq(users.uid, input.actorUid));
     const myStanding = sortedStandings.find((s) =>
@@ -5404,10 +5444,24 @@ export async function submitAuthoritativeChessAction(input: {
     await db
       .update(rooms)
       .set({
+        status: 'finished',
         gameStateJson: JSON.stringify(timeoutState),
         updatedAt: new Date(),
       })
       .where(eq(rooms.roomCode, cleanCode));
+
+    await db
+      .update(gameInvitations)
+      .set({ status: 'expired', updatedAt: new Date() })
+      .where(
+        and(
+          eq(gameInvitations.roomCode, cleanCode),
+          or(
+            eq(gameInvitations.status, 'pending'),
+            eq(gameInvitations.status, 'accepted')
+          )
+        )
+      );
 
     return await getRoomByCode(cleanCode);
   }
@@ -5451,10 +5505,24 @@ export async function submitAuthoritativeChessAction(input: {
     await db
       .update(rooms)
       .set({
+        status: 'finished',
         gameStateJson: JSON.stringify(resignedState),
         updatedAt: new Date(),
       })
       .where(eq(rooms.roomCode, cleanCode));
+
+    await db
+      .update(gameInvitations)
+      .set({ status: 'expired', updatedAt: new Date() })
+      .where(
+        and(
+          eq(gameInvitations.roomCode, cleanCode),
+          or(
+            eq(gameInvitations.status, 'pending'),
+            eq(gameInvitations.status, 'accepted')
+          )
+        )
+      );
 
     return await getRoomByCode(cleanCode);
   }
@@ -5526,10 +5594,26 @@ export async function submitAuthoritativeChessAction(input: {
     await db
       .update(rooms)
       .set({
+        ...(accepted ? { status: 'finished' } : {}),
         gameStateJson: JSON.stringify(respondedState),
         updatedAt: new Date(),
       })
       .where(eq(rooms.roomCode, cleanCode));
+
+    if (accepted) {
+      await db
+        .update(gameInvitations)
+        .set({ status: 'expired', updatedAt: new Date() })
+        .where(
+          and(
+            eq(gameInvitations.roomCode, cleanCode),
+            or(
+              eq(gameInvitations.status, 'pending'),
+              eq(gameInvitations.status, 'accepted')
+            )
+          )
+        );
+    }
 
     return await getRoomByCode(cleanCode);
   }
@@ -5665,10 +5749,26 @@ export async function submitAuthoritativeChessAction(input: {
   await db
     .update(rooms)
     .set({
+      ...(nextMatchStatus === 'gameover' ? { status: 'finished' } : {}),
       gameStateJson: JSON.stringify(nextState),
       updatedAt: new Date(),
     })
     .where(eq(rooms.roomCode, cleanCode));
+
+  if (nextMatchStatus === 'gameover') {
+    await db
+      .update(gameInvitations)
+      .set({ status: 'expired', updatedAt: new Date() })
+      .where(
+        and(
+          eq(gameInvitations.roomCode, cleanCode),
+          or(
+            eq(gameInvitations.status, 'pending'),
+            eq(gameInvitations.status, 'accepted')
+          )
+        )
+      );
+  }
 
   return await getRoomByCode(cleanCode);
 }
@@ -6094,6 +6194,36 @@ export async function recordGameMatchResult(input: {
       await syncAndEvaluatePlayerChallenges(partnerProfile.uid);
     }
 
+    // If this match was played in a multiplayer room, finalize the room status and expire its invitations
+    const detailRoomCode = String(
+      (input.details as Record<string, unknown> | undefined)?.roomCode || ''
+    )
+      .trim()
+      .toUpperCase();
+    const extractedRoomCode =
+      detailRoomCode ||
+      (cleanMatchKey.startsWith('room-')
+        ? cleanMatchKey.split('-')[1]?.trim().toUpperCase() || ''
+        : '');
+    if (extractedRoomCode) {
+      await db
+        .update(rooms)
+        .set({ status: 'finished', updatedAt: new Date() })
+        .where(eq(rooms.roomCode, extractedRoomCode));
+      await db
+        .update(gameInvitations)
+        .set({ status: 'expired', updatedAt: new Date() })
+        .where(
+          and(
+            eq(gameInvitations.roomCode, extractedRoomCode),
+            or(
+              eq(gameInvitations.status, 'pending'),
+              eq(gameInvitations.status, 'accepted')
+            )
+          )
+        );
+    }
+
     return {
       record: inserted[0],
       user: updatedUser ? sanitizeUserRow(updatedUser) : null,
@@ -6234,6 +6364,20 @@ export async function isCoupleCurrentlyInActiveMatch(
     const updatedTs = r.updatedAt ? new Date(r.updatedAt).getTime() : 0;
     if (updatedTs < fifteenMinsAgo) continue;
     try {
+      const gs = JSON.parse(r.gameStateJson || '{}') as Record<string, unknown>;
+      if (
+        gs.matchStatus === 'gameover' ||
+        gs.phase === 'finished' ||
+        Boolean(gs.matchOutcome)
+      ) {
+        // Automatically finalize any room whose gameState indicates the match already ended
+        await db
+          .update(rooms)
+          .set({ status: 'finished', updatedAt: new Date() })
+          .where(eq(rooms.roomCode, r.roomCode));
+        continue;
+      }
+
       const players: RoomParticipantPayload[] = JSON.parse(r.playersJson || '[]');
       const hasMember = players.some(
         (p) => (uidA && p.uid === uidA) || (uidB && p.uid === uidB)
@@ -6664,7 +6808,7 @@ export async function getMatchmakingStateForUser(actorUid: string) {
     const queue2v2Count = activeQueues.filter((q) => q.queueMode === '2v2').length;
 
     const c = coupleCtx.activeCouple;
-    const outgoingRows = await db
+    const rawOutgoingRows = await db
       .select()
       .from(gameInvitations)
       .where(
@@ -6680,6 +6824,26 @@ export async function getMatchmakingStateForUser(actorUid: string) {
       )
       .orderBy(desc(gameInvitations.createdAt))
       .limit(12);
+
+    // Filter out accepted invitations whose underlying room has already finished or expired
+    const outgoingRows: typeof rawOutgoingRows = [];
+    for (const inv of rawOutgoingRows) {
+      if (inv.status === 'accepted' && inv.roomCode && !inv.roomCode.startsWith('TEAM-')) {
+        const invRoom = await getRoomByCode(inv.roomCode);
+        if (!invRoom || invRoom.status === 'finished' || invRoom.status === 'expired') {
+          continue;
+        }
+        try {
+          const gs = JSON.parse(invRoom.gameStateJson || '{}') as Record<string, unknown>;
+          if (gs.matchStatus === 'gameover' || gs.phase === 'finished' || Boolean(gs.matchOutcome)) {
+            continue;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      outgoingRows.push(inv);
+    }
 
     if (!c) {
       return {
@@ -6753,8 +6917,35 @@ export async function getMatchmakingStateForUser(actorUid: string) {
     const latestEntry = refreshedEntries[0] || activeEntry;
 
     let matchedRoom = null;
-    if (latestEntry && latestEntry.matchedRoomCode) {
-      matchedRoom = await getRoomByCode(latestEntry.matchedRoomCode);
+    let effectiveQueueEntry = latestEntry;
+    if (effectiveQueueEntry && effectiveQueueEntry.matchedRoomCode) {
+      const candidateRoom = await getRoomByCode(effectiveQueueEntry.matchedRoomCode);
+      const isRoomFinished = (() => {
+        if (!candidateRoom) return true;
+        if (candidateRoom.status === 'finished' || candidateRoom.status === 'expired') {
+          return true;
+        }
+        try {
+          const gs = JSON.parse(candidateRoom.gameStateJson || '{}') as Record<string, unknown>;
+          return (
+            gs.matchStatus === 'gameover' ||
+            gs.phase === 'finished' ||
+            Boolean(gs.matchOutcome)
+          );
+        } catch {
+          return false;
+        }
+      })();
+      if (isRoomFinished) {
+        await db
+          .update(matchmakingQueue)
+          .set({ status: 'completed', updatedAt: new Date() })
+          .where(eq(matchmakingQueue.id, effectiveQueueEntry.id));
+        effectiveQueueEntry = null;
+        matchedRoom = null;
+      } else {
+        matchedRoom = candidateRoom;
+      }
     }
 
     let activeMatchRoom = null;
@@ -6763,18 +6954,18 @@ export async function getMatchmakingStateForUser(actorUid: string) {
     }
 
     const waitSeconds =
-      latestEntry && latestEntry.createdAt
-        ? Math.max(0, Math.floor((Date.now() - new Date(latestEntry.createdAt).getTime()) / 1000))
+      effectiveQueueEntry && effectiveQueueEntry.createdAt
+        ? Math.max(0, Math.floor((Date.now() - new Date(effectiveQueueEntry.createdAt).getTime()) / 1000))
         : 0;
     const allowedTrophyRange = 150 + Math.floor(waitSeconds / 10) * 100;
 
     return {
-      myQueueEntry: latestEntry
+      myQueueEntry: effectiveQueueEntry
         ? {
-            ...latestEntry,
+            ...effectiveQueueEntry,
             allowedTrophyRange,
             waitSeconds,
-            opponentProfiles: JSON.parse(latestEntry.opponentProfilesJson || '[]'),
+            opponentProfiles: JSON.parse(effectiveQueueEntry.opponentProfilesJson || '[]'),
           }
         : null,
       matchedRoom,
@@ -8689,11 +8880,22 @@ export async function respondToMailboxItem(input: {
    COUPLE VOICE CHAT (LIVEKIT + WEBRTC REAL-TIME AUDIO FOR PAIRED PARTNERS)
    ============================================================================ */
 
+export interface CoupleVoiceAudioPacket {
+  id: string;
+  senderUid: string;
+  senderUsername?: string;
+  mimeType: string;
+  dataBase64: string;
+  timestamp: number;
+}
+
 export interface CoupleVoiceSignalingPayload {
   offer?: { type: string; sdp: string } | null;
   answer?: { type: string; sdp: string } | null;
   callerCandidates?: Array<Record<string, unknown>>;
   calleeCandidates?: Array<Record<string, unknown>>;
+  audioPackets?: CoupleVoiceAudioPacket[];
+  reconnectSeq?: number;
   participantState?: Record<
     string,
     {
@@ -8703,6 +8905,21 @@ export interface CoupleVoiceSignalingPayload {
       updatedAt: number;
     }
   >;
+}
+
+const voiceSignalingLocks = new Map<string, Promise<unknown>>();
+
+async function withVoiceCallLock<T>(callId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = voiceSignalingLocks.get(callId) || Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  voiceSignalingLocks.set(callId, next);
+  try {
+    return await next;
+  } finally {
+    if (voiceSignalingLocks.get(callId) === next) {
+      voiceSignalingLocks.delete(callId);
+    }
+  }
 }
 
 function parseVoiceSignaling(raw: string | null | undefined): CoupleVoiceSignalingPayload & {
@@ -9092,6 +9309,9 @@ export async function syncCoupleVoiceSignaling(input: {
   offer?: { type: string; sdp: string } | null;
   answer?: { type: string; sdp: string } | null;
   iceCandidate?: Record<string, unknown> | null;
+  iceCandidates?: Array<Record<string, unknown>> | null;
+  audioPacket?: CoupleVoiceAudioPacket | null;
+  reconnectRestart?: boolean;
   micMuted?: boolean;
   speakerDeafened?: boolean;
   speakingLevel?: number;
@@ -9101,76 +9321,503 @@ export async function syncCoupleVoiceSignaling(input: {
     throw new Error('Unauthorized access to Couple Voice Call.');
   }
 
-  const rows = await db
-    .select()
-    .from(coupleVoiceCalls)
-    .where(eq(coupleVoiceCalls.callId, input.callId));
-  if (!rows.length) {
-    throw new Error('Voice call session not found.');
-  }
-  const call = rows[0];
-  if (call.coupleId !== state.coupleId) {
-    throw new Error('Forbidden: Call belongs to a different couple.');
+  await withVoiceCallLock(input.callId, async () => {
+    const rows = await db
+      .select()
+      .from(coupleVoiceCalls)
+      .where(eq(coupleVoiceCalls.callId, input.callId));
+    if (!rows.length) {
+      throw new Error('Voice call session not found.');
+    }
+    const call = rows[0];
+    if (call.coupleId !== state.coupleId) {
+      throw new Error('Forbidden: Call belongs to a different couple.');
+    }
+
+    const sig = parseVoiceSignaling(call.signalingJson);
+
+    if (input.reconnectRestart) {
+      sig.offer = null;
+      sig.answer = null;
+      sig.callerCandidates = [];
+      sig.calleeCandidates = [];
+      sig.reconnectSeq = (Number(sig.reconnectSeq) || 0) + 1;
+    }
+
+    if (input.offer) {
+      sig.offer = input.offer;
+      // When a fresh offer arrives, clear stale answer so callee generates a matching answer
+      if (!input.answer) {
+        sig.answer = null;
+      }
+    }
+    if (input.answer) {
+      sig.answer = input.answer;
+    }
+
+    const incomingCandidates: Array<Record<string, unknown>> = [];
+    if (input.iceCandidate && typeof input.iceCandidate === 'object') {
+      incomingCandidates.push(input.iceCandidate);
+    }
+    if (Array.isArray(input.iceCandidates)) {
+      for (const cand of input.iceCandidates) {
+        if (cand && typeof cand === 'object') incomingCandidates.push(cand);
+      }
+    }
+
+    if (incomingCandidates.length > 0) {
+      if (call.callerUid === input.actorUid) {
+        sig.callerCandidates = [
+          ...(sig.callerCandidates || []),
+          ...incomingCandidates,
+        ].slice(-40);
+      } else {
+        sig.calleeCandidates = [
+          ...(sig.calleeCandidates || []),
+          ...incomingCandidates,
+        ].slice(-40);
+      }
+    }
+
+    if (
+      input.audioPacket &&
+      typeof input.audioPacket.dataBase64 === 'string' &&
+      input.audioPacket.dataBase64.length > 0 &&
+      input.audioPacket.dataBase64.length < 180_000
+    ) {
+      const cutoff = Date.now() - 8_000;
+      const existingPackets = (sig.audioPackets || []).filter(
+        (p) => p && p.timestamp >= cutoff
+      );
+      sig.audioPackets = [
+        ...existingPackets,
+        {
+          id: input.audioPacket.id || `pkt-${input.actorUid}-${Date.now()}`,
+          senderUid: input.actorUid,
+          senderUsername: state.selfProfile?.username || 'Partner',
+          mimeType: input.audioPacket.mimeType || 'audio/wav',
+          dataBase64: input.audioPacket.dataBase64,
+          timestamp: Date.now(),
+        },
+      ].slice(-14);
+    }
+
+    const prevParticipant = sig.participantState?.[input.actorUid] || {
+      micMuted: false,
+      speakerDeafened: false,
+      speakingLevel: 0,
+      updatedAt: Date.now(),
+    };
+
+    sig.participantState = {
+      ...(sig.participantState || {}),
+      [input.actorUid]: {
+        micMuted:
+          input.micMuted !== undefined ? input.micMuted : prevParticipant.micMuted,
+        speakerDeafened:
+          input.speakerDeafened !== undefined
+            ? input.speakerDeafened
+            : prevParticipant.speakerDeafened,
+        speakingLevel:
+          input.speakingLevel !== undefined
+            ? input.speakingLevel
+            : prevParticipant.speakingLevel,
+        updatedAt: Date.now(),
+      },
+    };
+
+    const now = new Date();
+    const durationSeconds =
+      call.status === 'connected' && call.connectedAt
+        ? Math.max(
+            0,
+            Math.floor((now.getTime() - new Date(call.connectedAt).getTime()) / 1000)
+          )
+        : call.durationSeconds || 0;
+
+    await db
+      .update(coupleVoiceCalls)
+      .set({
+        signalingJson: JSON.stringify(sig),
+        durationSeconds,
+        updatedAt: now,
+      })
+      .where(eq(coupleVoiceCalls.id, call.id));
+  });
+
+  return await getCoupleVoiceChatState(input.actorUid);
+}
+
+/* ============================================================================
+   AUTHORITATIVE POST-GAME REMATCH SYSTEM (NEW MATCH ID + SIDE SWAPPING)
+   ============================================================================ */
+
+export interface RoomRematchStatePayload {
+  status: 'pending' | 'accepted' | 'declined' | 'cancelled' | 'expired';
+  requesterUid: string;
+  requesterUsername: string;
+  requestedAt: number;
+  expiresAt: number;
+  nextRoomCode?: string | null;
+  respondedByUid?: string | null;
+  respondedByUsername?: string | null;
+  updatedAt: number;
+}
+
+export async function requestRoomRematch(input: {
+  actorUid: string;
+  roomCode: string;
+}) {
+  const cleanCode = input.roomCode.trim().toUpperCase();
+  const room = await getRoomByCode(cleanCode);
+  if (!room) {
+    throw new Error(`Match room #${cleanCode} not found.`);
   }
 
-  const sig = parseVoiceSignaling(call.signalingJson);
-  if (input.offer) {
-    sig.offer = input.offer;
+  const players: RoomParticipantPayload[] = JSON.parse(room.playersJson || '[]');
+  const actorPlayer = players.find((p) => p.uid === input.actorUid);
+  if (!actorPlayer) {
+    throw new Error('Only participants of this completed match can request a rematch.');
   }
-  if (input.answer) {
-    sig.answer = input.answer;
-  }
-  if (input.iceCandidate) {
-    if (call.callerUid === input.actorUid) {
-      sig.callerCandidates = [...(sig.callerCandidates || []), input.iceCandidate].slice(-30);
-    } else {
-      sig.calleeCandidates = [...(sig.calleeCandidates || []), input.iceCandidate].slice(-30);
+
+  const gameState = JSON.parse(room.gameStateJson || '{}') as Record<string, unknown>;
+  const existingRematch = gameState.rematchState as RoomRematchStatePayload | undefined;
+  const now = Date.now();
+
+  // If a rematch was already accepted and created a new room, return it idempotently
+  if (existingRematch?.status === 'accepted' && existingRematch.nextRoomCode) {
+    const nextRoom = await getRoomByCode(existingRematch.nextRoomCode);
+    if (nextRoom) {
+      return { room, nextRoom, rematchState: existingRematch };
     }
   }
 
-  const prevParticipant = sig.participantState?.[input.actorUid] || {
-    micMuted: false,
-    speakerDeafened: false,
-    speakingLevel: 0,
-    updatedAt: Date.now(),
+  // If the opponent ALREADY requested a rematch that is still pending and not expired, auto-accept it!
+  if (
+    existingRematch?.status === 'pending' &&
+    existingRematch.requesterUid !== input.actorUid &&
+    existingRematch.expiresAt > now
+  ) {
+    return await respondRoomRematch({
+      actorUid: input.actorUid,
+      roomCode: cleanCode,
+      accept: true,
+    });
+  }
+
+  // Prevent duplicate pending rematch requests by the same player
+  if (
+    existingRematch?.status === 'pending' &&
+    existingRematch.requesterUid === input.actorUid &&
+    existingRematch.expiresAt > now
+  ) {
+    return { room, nextRoom: null, rematchState: existingRematch };
+  }
+
+  // Verify at least one opponent is present in the room
+  const opponents = players.filter((p) => p.uid !== input.actorUid);
+  if (opponents.length === 0) {
+    throw new Error('Opponent is no longer in this match room.');
+  }
+
+  const rematchState: RoomRematchStatePayload = {
+    status: 'pending',
+    requesterUid: input.actorUid,
+    requesterUsername: actorPlayer.username,
+    requestedAt: now,
+    expiresAt: now + 60_000,
+    nextRoomCode: null,
+    updatedAt: now,
   };
 
-  sig.participantState = {
-    ...(sig.participantState || {}),
-    [input.actorUid]: {
-      micMuted:
-        input.micMuted !== undefined ? input.micMuted : prevParticipant.micMuted,
-      speakerDeafened:
-        input.speakerDeafened !== undefined
-          ? input.speakerDeafened
-          : prevParticipant.speakerDeafened,
-      speakingLevel:
-        input.speakingLevel !== undefined
-          ? input.speakingLevel
-          : prevParticipant.speakingLevel,
-      updatedAt: Date.now(),
-    },
+  const nextGameState = {
+    ...gameState,
+    rematchState,
+    stateVersion: (Number(gameState.stateVersion) || 1) + 1,
   };
-
-  const now = new Date();
-  const durationSeconds =
-    call.status === 'connected' && call.connectedAt
-      ? Math.max(
-          0,
-          Math.floor((now.getTime() - new Date(call.connectedAt).getTime()) / 1000)
-        )
-      : call.durationSeconds || 0;
 
   await db
-    .update(coupleVoiceCalls)
+    .update(rooms)
     .set({
-      signalingJson: JSON.stringify(sig),
-      durationSeconds,
-      updatedAt: now,
+      status: 'finished',
+      gameStateJson: JSON.stringify(nextGameState),
+      updatedAt: new Date(),
     })
-    .where(eq(coupleVoiceCalls.id, call.id));
+    .where(eq(rooms.roomCode, cleanCode));
 
-  return await getCoupleVoiceChatState(input.actorUid);
+  const updatedRoom = await getRoomByCode(cleanCode);
+  return { room: updatedRoom, nextRoom: null, rematchState };
+}
+
+export async function respondRoomRematch(input: {
+  actorUid: string;
+  roomCode: string;
+  accept: boolean;
+}) {
+  const cleanCode = input.roomCode.trim().toUpperCase();
+  const room = await getRoomByCode(cleanCode);
+  if (!room) {
+    throw new Error(`Match room #${cleanCode} not found.`);
+  }
+
+  const players: RoomParticipantPayload[] = JSON.parse(room.playersJson || '[]');
+  const teams: RoomCoupleTeamPayload[] = JSON.parse(room.teamsJson || '[]');
+  const prevSettings: Record<string, unknown> = JSON.parse(room.settingsJson || '{}');
+  const gameState = JSON.parse(room.gameStateJson || '{}') as Record<string, unknown>;
+
+  const actorPlayer = players.find((p) => p.uid === input.actorUid);
+  if (!actorPlayer) {
+    throw new Error('Only participants of this completed match can respond to a rematch.');
+  }
+
+  const existingRematch = gameState.rematchState as RoomRematchStatePayload | undefined;
+  const now = Date.now();
+
+  if (existingRematch?.status === 'accepted' && existingRematch.nextRoomCode) {
+    const nextRoom = await getRoomByCode(existingRematch.nextRoomCode);
+    if (nextRoom) {
+      return { room, nextRoom, rematchState: existingRematch };
+    }
+  }
+
+  if (!existingRematch || existingRematch.status !== 'pending') {
+    throw new Error('There is no active pending rematch request for this match.');
+  }
+
+  if (existingRematch.expiresAt <= now) {
+    const expiredRematch: RoomRematchStatePayload = {
+      ...existingRematch,
+      status: 'expired',
+      updatedAt: now,
+    };
+    await db
+      .update(rooms)
+      .set({
+        status: 'finished',
+        gameStateJson: JSON.stringify({
+          ...gameState,
+          rematchState: expiredRematch,
+          stateVersion: (Number(gameState.stateVersion) || 1) + 1,
+        }),
+        updatedAt: new Date(),
+      })
+      .where(eq(rooms.roomCode, cleanCode));
+    throw new Error('This rematch request has expired.');
+  }
+
+  if (existingRematch.requesterUid === input.actorUid) {
+    throw new Error('Your opponent must explicitly accept your rematch request.');
+  }
+
+  if (!input.accept) {
+    const declinedRematch: RoomRematchStatePayload = {
+      ...existingRematch,
+      status: 'declined',
+      respondedByUid: input.actorUid,
+      respondedByUsername: actorPlayer.username,
+      updatedAt: now,
+    };
+    const nextGameState = {
+      ...gameState,
+      rematchState: declinedRematch,
+      stateVersion: (Number(gameState.stateVersion) || 1) + 1,
+    };
+    await db
+      .update(rooms)
+      .set({
+        status: 'finished',
+        gameStateJson: JSON.stringify(nextGameState),
+        updatedAt: new Date(),
+      })
+      .where(eq(rooms.roomCode, cleanCode));
+    const updatedRoom = await getRoomByCode(cleanCode);
+    return { room: updatedRoom, nextRoom: null, rematchState: declinedRematch };
+  }
+
+  // Accepted! Create a brand-new match room with a new unique roomCode, carry over settings, and swap sides
+  const effectiveMode: '1v1' | '2v2' | 'party' =
+    room.mode === 'party' ? 'party' : room.mode === '2v2' ? '2v2' : '1v1';
+
+  const swappedHostColor =
+    room.gameId === 'chess'
+      ? gameState.whiteUid === room.hostUid
+        ? 'b'
+        : 'w'
+      : undefined;
+
+  const carriedSettings: Record<string, unknown> = {
+    ...prevSettings,
+    rematchFromRoomCode: cleanCode,
+    ...(room.gameId === 'chess'
+      ? {
+          hostColorPreference: swappedHostColor,
+          timePresetId: gameState.timePresetId || prevSettings.timePresetId || 'rapid-10-0',
+          timeControlLabel:
+            gameState.timeControlLabel || prevSettings.timeControlLabel || 'Rapid 10+0',
+          initialTimeMs: Number(
+            gameState.initialTimeMs || prevSettings.initialTimeMs || 600_000
+          ),
+          incrementSeconds: Number(
+            gameState.incrementSeconds ?? prevSettings.incrementSeconds ?? 5
+          ),
+          isUnlimited: Boolean(
+            gameState.isUnlimited ?? prevSettings.isUnlimited ?? false
+          ),
+        }
+      : {}),
+  };
+
+  const newRoomRaw = await createValidatedMultiplayerRoom({
+    hostUid: room.hostUid,
+    gameId: room.gameId,
+    mode: effectiveMode,
+    visibility: 'private',
+    joinPolicy: 'immediate',
+    invitedUids: players.map((p) => p.uid),
+    settings: carriedSettings,
+    includePairedPartner: effectiveMode !== '1v1',
+    internalAllow1v1: true,
+  });
+
+  const resetPlayers = players.map((p) => ({
+    ...p,
+    ready: true,
+    joinedAt: new Date().toISOString(),
+  }));
+  const resetTeams = teams.map((t) => ({
+    ...t,
+    bothJoined: true,
+    bothReady: true,
+    members: (t.members || []).map((m) => ({
+      ...m,
+      joined: true,
+      ready: true,
+    })),
+  }));
+
+  const freshInitialState = buildInitialMatchGameState({
+    gameId: room.gameId,
+    mode: effectiveMode,
+    hostUid: room.hostUid,
+    players: resetPlayers,
+    teams: resetTeams,
+    settings: carriedSettings,
+    existingState: {
+      sessionSeed: generateFreshGameSeed(),
+      stateVersion: 1,
+      turnSlot: gameState.turnSlot === 1 ? 2 : 1,
+    },
+  });
+
+  await db
+    .update(rooms)
+    .set({
+      status: 'playing',
+      playersJson: JSON.stringify(resetPlayers),
+      teamsJson: JSON.stringify(resetTeams),
+      settingsJson: JSON.stringify(carriedSettings),
+      gameStateJson: JSON.stringify(freshInitialState),
+      updatedAt: new Date(),
+    })
+    .where(eq(rooms.roomCode, newRoomRaw.roomCode));
+
+  const acceptedRematch: RoomRematchStatePayload = {
+    ...existingRematch,
+    status: 'accepted',
+    nextRoomCode: newRoomRaw.roomCode,
+    respondedByUid: input.actorUid,
+    respondedByUsername: actorPlayer.username,
+    updatedAt: now,
+  };
+
+  const finishedRoomState = {
+    ...gameState,
+    rematchState: acceptedRematch,
+    stateVersion: (Number(gameState.stateVersion) || 1) + 1,
+  };
+
+  await db
+    .update(rooms)
+    .set({
+      status: 'finished',
+      gameStateJson: JSON.stringify(finishedRoomState),
+      updatedAt: new Date(),
+    })
+    .where(eq(rooms.roomCode, cleanCode));
+
+  const [updatedOldRoom, hydratedNewRoom] = await Promise.all([
+    getRoomByCode(cleanCode),
+    getRoomByCode(newRoomRaw.roomCode),
+  ]);
+
+  return {
+    room: updatedOldRoom,
+    nextRoom: hydratedNewRoom,
+    rematchState: acceptedRematch,
+  };
+}
+
+export async function cancelRoomRematch(input: {
+  actorUid: string;
+  roomCode: string;
+  reason?: 'cancelled' | 'player_left';
+}) {
+  const cleanCode = input.roomCode.trim().toUpperCase();
+  const room = await getRoomByCode(cleanCode);
+  if (!room) {
+    return { room: null, rematchState: null };
+  }
+
+  const gameState = JSON.parse(room.gameStateJson || '{}') as Record<string, unknown>;
+  const existingRematch = gameState.rematchState as RoomRematchStatePayload | undefined;
+  const now = Date.now();
+
+  const nextRematch: RoomRematchStatePayload = existingRematch
+    ? {
+        ...existingRematch,
+        status: input.reason === 'player_left' ? 'declined' : 'cancelled',
+        respondedByUid: input.actorUid,
+        updatedAt: now,
+      }
+    : {
+        status: 'cancelled',
+        requesterUid: input.actorUid,
+        requesterUsername: 'Player',
+        requestedAt: now,
+        expiresAt: now,
+        updatedAt: now,
+      };
+
+  const nextGameState = {
+    ...gameState,
+    rematchState: nextRematch,
+    stateVersion: (Number(gameState.stateVersion) || 1) + 1,
+  };
+
+  await db
+    .update(rooms)
+    .set({
+      status: 'finished',
+      gameStateJson: JSON.stringify(nextGameState),
+      updatedAt: new Date(),
+    })
+    .where(eq(rooms.roomCode, cleanCode));
+
+  await db
+    .update(gameInvitations)
+    .set({ status: 'expired', updatedAt: new Date() })
+    .where(
+      and(
+        eq(gameInvitations.roomCode, cleanCode),
+        or(
+          eq(gameInvitations.status, 'pending'),
+          eq(gameInvitations.status, 'accepted')
+        )
+      )
+    );
+
+  const updatedRoom = await getRoomByCode(cleanCode);
+  return { room: updatedRoom, rematchState: nextRematch };
 }
 
 export async function testLiveKitAndVoiceDiagnostics(actorUid?: string) {

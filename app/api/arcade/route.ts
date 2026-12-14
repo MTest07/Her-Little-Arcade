@@ -77,6 +77,9 @@ import {
   respondCoupleVoiceCall,
   endCoupleVoiceCall,
   syncCoupleVoiceSignaling,
+  requestRoomRematch,
+  respondRoomRematch,
+  cancelRoomRematch,
   testLiveKitAndVoiceDiagnostics,
 } from '@/src/db/repository';
 
@@ -1077,6 +1080,9 @@ export async function POST(req: NextRequest) {
         offer: body.offer,
         answer: body.answer,
         iceCandidate: body.iceCandidate,
+        iceCandidates: Array.isArray(body.iceCandidates) ? body.iceCandidates : undefined,
+        audioPacket: body.audioPacket || undefined,
+        reconnectRestart: Boolean(body.reconnectRestart),
         micMuted:
           typeof body.micMuted === 'boolean' ? body.micMuted : undefined,
         speakerDeafened:
@@ -1089,6 +1095,32 @@ export async function POST(req: NextRequest) {
             : undefined,
       });
       return NextResponse.json({ coupleVoiceState });
+    }
+
+    if (action === 'request_rematch') {
+      const out = await requestRoomRematch({
+        actorUid: identity.uid,
+        roomCode: String(body.roomCode || ''),
+      });
+      return NextResponse.json(out);
+    }
+
+    if (action === 'respond_rematch') {
+      const out = await respondRoomRematch({
+        actorUid: identity.uid,
+        roomCode: String(body.roomCode || ''),
+        accept: Boolean(body.accept),
+      });
+      return NextResponse.json(out);
+    }
+
+    if (action === 'cancel_rematch') {
+      const out = await cancelRoomRematch({
+        actorUid: identity.uid,
+        roomCode: String(body.roomCode || ''),
+        reason: body.reason === 'player_left' ? 'player_left' : 'cancelled',
+      });
+      return NextResponse.json(out);
     }
 
     if (action === 'test_livekit_diagnostics') {

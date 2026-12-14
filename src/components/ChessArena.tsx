@@ -10,6 +10,7 @@ import {
 import { soundFX } from '@/src/lib/sound';
 import { AnimatedSkinnedAvatar } from '@/src/components/CosmeticAvatarAndBanner';
 import { MultiplayerRoomState } from '@/src/components/VoiceAndLobbyDock';
+import PostGameRematchSection from '@/src/components/PostGameRematchSection';
 import {
   Clock,
   RotateCcw,
@@ -232,11 +233,37 @@ export function ChessArena({
   const lastSyncedVersionRef = useRef<number>(-1);
   const lastRecordedSeedRef = useRef<string>('');
   const timeoutClaimedForSeedRef = useRef<string>('');
+  const lastRoomCodeRef = useRef<string>(activeRoom?.roomCode || '');
 
   const effectiveGameState = (activeRoom?.gameState || roomGameState || {}) as Record<
     string,
     unknown
   >;
+
+  // Reset local board state cleanly when switching to a brand-new rematch roomCode
+  useEffect(() => {
+    const nextCode = activeRoom?.roomCode || '';
+    if (nextCode && nextCode !== lastRoomCodeRef.current) {
+      lastRoomCodeRef.current = nextCode;
+      lastSyncedVersionRef.current = -1;
+      const freshChess = new Chess();
+      chessRef.current = freshChess;
+      Promise.resolve().then(() => {
+        setFen(freshChess.fen());
+        setSelectedSquare(null);
+        setLegalTargets([]);
+        setLastMoveSquares(null);
+        setPendingPromotion(null);
+        setMoveHistory([]);
+        setCapturedByWhite([]);
+        setCapturedByBlack([]);
+        setGameOverReason(null);
+        setWinnerLabel(null);
+        setActiveTurn('w');
+        setShellState('playing');
+      });
+    }
+  }, [activeRoom?.roomCode]);
 
   const roomPlayers = activeRoom?.players || [];
   const bothHumanPlayersPresent = roomPlayers.length >= 2;
@@ -453,6 +480,7 @@ export function ChessArena({
             const baseScore =
               myOutcome === 'win' ? 1200 : myOutcome === 'draw' ? 650 : 300;
             onMatchFinished(myOutcome, baseScore + movesCount * 10, {
+              roomCode: activeRoom?.roomCode,
               preset: String(effectiveGameState.timeControlLabel || 'Rapid 10+0'),
               moves: movesCount,
               reason,
@@ -1449,9 +1477,9 @@ export function ChessArena({
               </div>
             </div>
 
-            {/* Action Controls */}
+            {/* Action Controls (Active Gameplay Only — No Rematch or Lobby Controls Here) */}
             <div className="mt-4 space-y-2.5 border-t border-stone-800 pt-4">
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   disabled={
@@ -1480,30 +1508,13 @@ export function ChessArena({
                   <Flag className="h-3.5 w-3.5" />
                   <span>Resign</span>
                 </button>
-                <button
-                  type="button"
-                  disabled={submittingAction || !bothHumanPlayersPresent}
-                  onClick={startNewChessMatch}
-                  className="flex items-center justify-center gap-1.5 rounded-lg border border-stone-700 bg-stone-900 px-3 py-2 text-xs font-medium text-stone-200 hover:bg-stone-800 disabled:opacity-45 whitespace-nowrap shrink-0"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span>Rematch</span>
-                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setShellState('title')}
-                className="w-full rounded-lg border border-stone-800 bg-stone-900/60 py-2 text-xs text-stone-400 hover:text-stone-200"
-              >
-                Configure Next Match Clock (
-                {String(effectiveGameState.timeControlLabel || selectedPreset.label)})
-              </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* GAME OVER SUMMARY OVERLAY */}
+      {/* GAME OVER SUMMARY & DEDICATED POST-GAME REMATCH POPUP */}
       {shellState === 'gameover' && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4">
           <div className="w-full max-w-md rounded-2xl border border-stone-700 bg-stone-900 p-6 text-center shadow-2xl">
@@ -1532,23 +1543,46 @@ export function ChessArena({
               </div>
             </div>
 
-            <div className="mt-5 flex gap-2.5">
-              <button
-                type="button"
-                data-start="true"
-                disabled={submittingAction}
-                onClick={startNewChessMatch}
-                className="flex-1 rounded-lg bg-amber-500 py-2.5 text-xs font-bold text-stone-950 hover:bg-amber-400 disabled:opacity-50"
-              >
-                Play Rematch (Swap Colors)
-              </button>
-              <button
-                type="button"
-                onClick={onBackToArcade}
-                className="flex-1 rounded-lg border border-stone-700 bg-stone-800 py-2.5 text-xs font-semibold text-stone-200 hover:bg-stone-700"
-              >
-                Back to Hub
-              </button>
+            <div className="mt-5">
+              {activeRoom?.roomCode ? (
+                <PostGameRematchSection
+                  roomCode={activeRoom.roomCode}
+                  currentUid={currentUser?.uid}
+                  currentName={currentUser?.username || playerName}
+                  opponentName={myColor === 'w' ? blackUsername : whiteUsername}
+                  isTurnBasedSwap={true}
+                  authFetcher={authFetcher}
+                  onRematchAccepted={(nextRoom) => {
+                    const parsed = parseRoomPayload(
+                      nextRoom as unknown as Record<string, unknown>
+                    );
+                    if (onRoomUpdated) {
+                      onRoomUpdated(parsed);
+                    }
+                    soundFX.playSuccess();
+                  }}
+                  onReturnToSelection={onBackToArcade}
+                />
+              ) : (
+                <div className="flex gap-2.5">
+                  <button
+                    type="button"
+                    data-start="true"
+                    disabled={submittingAction}
+                    onClick={startNewChessMatch}
+                    className="flex-1 rounded-lg bg-amber-500 py-2.5 text-xs font-bold text-stone-950 hover:bg-amber-400 disabled:opacity-50"
+                  >
+                    Play Rematch (Swap Colors)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onBackToArcade}
+                    className="flex-1 rounded-lg border border-stone-700 bg-stone-800 py-2.5 text-xs font-semibold text-stone-200 hover:bg-stone-700"
+                  >
+                    Return to Game Selection
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>

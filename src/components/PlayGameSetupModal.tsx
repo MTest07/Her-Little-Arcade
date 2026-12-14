@@ -362,16 +362,21 @@ export function PlayGameSetupModal({
         setIncomingPartnerInvites(data.incomingInvitations);
       }
 
-      // Check if an active match room is already in 'playing' state for this user
+      // Check if an active match room is already in 'playing' state for this user and this exact game
       if (data.activeMatchRoom) {
         const parsedActive = parseRoomPayload(data.activeMatchRoom);
+        const gsActive = (parsedActive.gameState || {}) as Record<string, unknown>;
+        const isFinishedState =
+          parsedActive.status !== 'playing' ||
+          gsActive.matchStatus === 'gameover' ||
+          gsActive.phase === 'finished' ||
+          Boolean(gsActive.matchOutcome);
         const minPlayersRequired =
           parsedActive.mode === 'party' ? 6 : parsedActive.mode === '2v2' ? 4 : 2;
         if (
-          parsedActive.status === 'playing' &&
+          !isFinishedState &&
           parsedActive.players.length >= minPlayersRequired &&
-          (parsedActive.gameId === selectedGameId ||
-            (activeRoom && parsedActive.roomCode === activeRoom.roomCode))
+          parsedActive.gameId === selectedGameId
         ) {
           onRoomJoinedOrCreated(parsedActive, true);
           return;
@@ -380,14 +385,13 @@ export function PlayGameSetupModal({
 
       if (Array.isArray(data.outgoingInvitations)) {
         setOutgoingInvitations(data.outgoingInvitations);
-        // Check if an outgoing 1v1 or 2v2 invitation was accepted — always transition when modal is open!
+        // Check if an outgoing 1v1 or 2v2 invitation for the currently selected game was accepted
         const acceptedInvite = (data.outgoingInvitations as OutgoingInvitationItem[]).find(
           (inv) =>
             (inv.inviteType === '1v1' || inv.inviteType === '2v2') &&
             inv.status === 'accepted' &&
             inv.roomCode &&
-            (inv.gameId === selectedGameId ||
-              (activeRoom && inv.roomCode === activeRoom.roomCode))
+            inv.gameId === selectedGameId
         );
         if (acceptedInvite) {
           const roomRes = await authFetcher(
@@ -396,7 +400,13 @@ export function PlayGameSetupModal({
           const roomData = await roomRes.json();
           if (roomData?.room) {
             const parsed = parseRoomPayload(roomData.room);
-            if (parsed.status === 'playing' && parsed.players.length >= 2) {
+            const gs = (parsed.gameState || {}) as Record<string, unknown>;
+            const isFinished =
+              parsed.status !== 'playing' ||
+              gs.matchStatus === 'gameover' ||
+              gs.phase === 'finished' ||
+              Boolean(gs.matchOutcome);
+            if (!isFinished && parsed.players.length >= 2) {
               onRoomJoinedOrCreated(parsed, true);
               return;
             }

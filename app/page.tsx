@@ -42,6 +42,7 @@ import {
   IncomingInvitationRecord,
   parseRawDatabaseRoom,
 } from '@/src/components/VoiceAndLobbyDock';
+import { GameplaySidebarDock } from '@/src/components/GameplaySidebarDock';
 import { PlayGameSetupModal } from '@/src/components/PlayGameSetupModal';
 import {
   useGsapSectionTransition,
@@ -396,11 +397,24 @@ export default function HerLittleArcadePage() {
 
       setSelectedMultiplayerMode(resolvedMode);
 
-      // If already in an active room with all required seats filled for this game & mode, launch immediately
+      const gs = (activeRoom?.gameState || {}) as Record<string, unknown>;
+      const isActiveRoomFinished =
+        !activeRoom ||
+        activeRoom.status === 'finished' ||
+        activeRoom.status === 'expired' ||
+        gs.matchStatus === 'gameover' ||
+        gs.phase === 'finished' ||
+        Boolean(gs.matchOutcome);
+
+      // Clear stale or finished room when picking a new game or after completing a match
+      if (activeRoom && (isActiveRoomFinished || activeRoom.gameId !== game.id)) {
+        setActiveRoom(null);
+      }
+
+      // If already in a genuinely active in-progress room with all required seats filled for this exact game & mode, launch immediately
       if (
         activeRoom &&
-        activeRoom.status !== 'finished' &&
-        activeRoom.status !== 'expired' &&
+        !isActiveRoomFinished &&
         activeRoom.gameId === game.id &&
         activeRoom.mode === resolvedMode &&
         activeRoom.players.length >= activeRoom.maxPlayers
@@ -1755,7 +1769,8 @@ export default function HerLittleArcadePage() {
             <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
               <div
                 className={
-                  activeGameDef.collection === 'multiplayer'
+                  activeGameDef.collection === 'multiplayer' ||
+                  activeGameDef.collection === 'party'
                     ? 'xl:col-span-8'
                     : 'xl:col-span-12'
                 }
@@ -1925,6 +1940,7 @@ export default function HerLittleArcadePage() {
                       });
                     }}
                     onBackToArcade={() => {
+                      setActiveRoom(null);
                       handleLaunchGame(null);
                     }}
                     onMatchFinished={(res, score, details) =>
@@ -1945,6 +1961,8 @@ export default function HerLittleArcadePage() {
                       equippedSkin: currentUser.equippedSkin,
                     }}
                     activeRoom={activeRoom}
+                    authFetcher={authFetcher}
+                    onRoomUpdated={(nextRoom) => setActiveRoom(nextRoom)}
                     roomMode={
                       activeRoom?.mode === '2v2' || selectedMultiplayerMode === '2v2'
                         ? '2v2'
@@ -1965,6 +1983,7 @@ export default function HerLittleArcadePage() {
                     autostart={autostartGame}
                     personalizedItems={personalizedItems}
                     onBackToArcade={() => {
+                      setActiveRoom(null);
                       handleLaunchGame(null);
                     }}
                     onMatchFinished={(gId, mode, res, score, xp, coins, details) =>
@@ -1974,28 +1993,16 @@ export default function HerLittleArcadePage() {
                 )}
               </div>
 
-              {activeGameDef.collection === 'multiplayer' && (
+              {(activeGameDef.collection === 'multiplayer' ||
+                activeGameDef.collection === 'party') && (
                 <div className="xl:col-span-4">
-                  <VoiceAndLobbyDock
+                  <GameplaySidebarDock
                     currentUser={currentUser}
-                    sessionToken={sessionToken}
                     activeCouple={activeCouple}
                     activeRoom={activeRoom}
-                    incomingInvitations={incomingInvitations}
-                    preferredMode={
-                      selectedMultiplayerMode === '2v2' ? '2v2' : '1v1'
-                    }
-                    onRefreshInvitations={() => loadBootstrapData(currentUser.uid)}
-                    onUpdateRoom={handlePersistRoom}
-                    onStartRoomGame={(room) => {
-                      handleLaunchGame(room.gameId, { autostart: true });
-                    }}
-                    onSelectGame={(nextId) => handleLaunchGame(nextId)}
-                    onOpenCouplePairing={() => {
-                      handleLaunchGame(null);
-                      setActiveSection('profile');
-                    }}
-                    onVoiceAchievement={() => setVoiceJoinedOnce(true)}
+                    coupleVoiceController={coupleVoiceController}
+                    authFetcher={authFetcher}
+                    onRoomUpdated={(nextRoom) => setActiveRoom(nextRoom)}
                   />
                 </div>
               )}
@@ -2287,24 +2294,46 @@ export default function HerLittleArcadePage() {
                   SECTION 3A: PARTY GAMES (3 TO 10 COUPLES · 12 PLAYABLE PARTY GAMES)
                   ============================================================ */}
               {activeSection === 'mp-party' && (
-                <PartyGamesArena
-                  currentUser={{
-                    uid: currentUser.uid,
-                    username: currentUser.username,
-                    avatar: currentUser.avatar,
-                    customPhotoUrl: currentUser.customPhotoUrl,
-                    equippedSkin: currentUser.equippedSkin,
-                    equippedBanner: currentUser.equippedBanner,
-                    level: levelMetrics.level,
-                  }}
-                  activeCouple={activeCouple}
-                  activeRoom={activeRoom}
-                  authFetcher={authFetcher}
-                  onRoomUpdated={(nextRoom) => setActiveRoom(nextRoom)}
-                  onLeaveRoom={() => setActiveRoom(null)}
-                  onOpenCouplePairing={() => setActiveSection('profile')}
-                  onXpAwarded={() => loadBootstrapData(currentUser.uid)}
-                />
+                <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+                  <div
+                    className={
+                      activeRoom?.mode === 'party' && activeRoom?.status === 'playing'
+                        ? 'xl:col-span-8'
+                        : 'xl:col-span-12'
+                    }
+                  >
+                    <PartyGamesArena
+                      currentUser={{
+                        uid: currentUser.uid,
+                        username: currentUser.username,
+                        avatar: currentUser.avatar,
+                        customPhotoUrl: currentUser.customPhotoUrl,
+                        equippedSkin: currentUser.equippedSkin,
+                        equippedBanner: currentUser.equippedBanner,
+                        level: levelMetrics.level,
+                      }}
+                      activeCouple={activeCouple}
+                      activeRoom={activeRoom}
+                      authFetcher={authFetcher}
+                      onRoomUpdated={(nextRoom) => setActiveRoom(nextRoom)}
+                      onLeaveRoom={() => setActiveRoom(null)}
+                      onOpenCouplePairing={() => setActiveSection('profile')}
+                      onXpAwarded={() => loadBootstrapData(currentUser.uid)}
+                    />
+                  </div>
+                  {activeRoom?.mode === 'party' && activeRoom?.status === 'playing' && (
+                    <div className="xl:col-span-4">
+                      <GameplaySidebarDock
+                        currentUser={currentUser}
+                        activeCouple={activeCouple}
+                        activeRoom={activeRoom}
+                        coupleVoiceController={coupleVoiceController}
+                        authFetcher={authFetcher}
+                        onRoomUpdated={(nextRoom) => setActiveRoom(nextRoom)}
+                      />
+                    </div>
+                  )}
+                </div>
               )}
 
               {/* ============================================================
